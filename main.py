@@ -8,20 +8,18 @@ import keep_alive
 TOKEN = os.getenv("DISCORD_TOKEN")
 
 intents = discord.Intents.default()
-intents.members = True  # ロール付与に必要
+intents.members = True
 
 class AuthBot(commands.Bot):
     def __init__(self):
-        super().__init__(command_prefix="/", intents=intents)
+        super().__init__(command_prefix="!", intents=intents)
 
     async def setup_hook(self):
-        # 永続的なビュー（再起動後もボタンが動くようにする）
         self.add_view(VerifyButtonView())
         await self.tree.sync()
 
 bot = AuthBot()
 
-# Flask側から呼び出されるロール付与関数
 async def assign_role(guild_id: int, user_id: int, role_id: int):
     guild = bot.get_guild(guild_id)
     if not guild:
@@ -36,7 +34,6 @@ async def assign_role(guild_id: int, user_id: int, role_id: int):
     if role and member:
         await member.add_roles(role, reason="Web認証完了")
 
-# 認証パネルのボタンUI
 class VerifyButtonView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
@@ -48,12 +45,11 @@ class VerifyButtonView(discord.ui.View):
 
         if not config or "base_url" not in config or "role_id" not in config:
             await interaction.response.send_message(
-                "⚠️ サーバーの認証設定が完了していません。管理者に `/setup2` と `/setupwebauth` の実行を依頼してください。",
+                "⚠️ このサーバーの認証設定が完了していません。管理者に `/setup2` と `/setupwebauth` の実行を依頼してください。",
                 ephemeral=True
             )
             return
 
-        # ユーザー固有のワンタイムトークンを生成
         user_token = secrets.token_urlsafe(24)
         keep_alive.auth_tokens[user_token] = {
             "user_id": interaction.user.id,
@@ -66,16 +62,16 @@ class VerifyButtonView(discord.ui.View):
 
         embed = discord.Embed(
             title="🔐 Web認証リンクを発行しました",
-            description=f"以下のリンクから認証を完了してください。\n\n👉 **[認証ページを開く]({verify_url})**\n\n※このリンクはあなた専用です。他人に共有しないでください。",
+            description=f"以下のリンクから認証を完了してください。\n\n👉 **[認証ページを開く]({verify_url})**\n\n※このリンクはあなた専用です。",
             color=discord.Color.blue()
         )
-        if config.get("link"):
+        if config.get("link") and config.get("link") != "なし":
             embed.add_field(name="関連リンク", value=config["link"], inline=False)
 
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
-# コマンド1: /setup2 {guildid} {baseurl}
-@bot.tree.command(name="setup2", description="サーバーIDとベースURL（RenderのURL）を設定します")
+# /setup2 コマンド
+@bot.tree.command(name="setup2", description="サーバーのベースURL（RenderのURL）を設定します")
 @app_commands.describe(
     guildid="設定対象のサーバーID",
     baseurl="RenderのURL（例: https://your-app.onrender.com）"
@@ -98,11 +94,11 @@ async def setup2(interaction: discord.Interaction, guildid: str, baseurl: str):
         ephemeral=True
     )
 
-# コマンド2: /setupwebauth {role} {link} {リダイレクトurl}
+# /setupwebauth コマンド
 @bot.tree.command(name="setupwebauth", description="認証ロール・案内リンク・リダイレクトURLを設定し認証パネルを設置します")
 @app_commands.describe(
     role="認証完了後に付与するロール",
-    link="案内用URL（不要な場合は 'なし' 等）",
+    link="案内用URL（ない場合は 'なし'）",
     redirect_url="Discord Developer Portalに登録したリダイレクトURL（例: https://your-app.onrender.com/callback）"
 )
 @app_commands.default_permissions(administrator=True)
@@ -120,7 +116,7 @@ async def setupwebauth(interaction: discord.Interaction, role: discord.Role, lin
         description="下のボタンを押して専用URLを発行し、Web認証を行ってください。",
         color=discord.Color.green()
     )
-    if link.startswith("http"):
+    if link and link != "なし":
         embed.add_field(name="詳細・規約リンク", value=link, inline=False)
 
     await interaction.response.send_message("✅ Web認証パネルを設置しました。", ephemeral=True)
@@ -131,6 +127,5 @@ async def on_ready():
     print(f"Logged in as {bot.user} (ID: {bot.user.id})")
 
 if __name__ == "__main__":
-    # Flaskサーバー（keep_alive）を別スレッドで起動
     keep_alive.keep_alive(bot, assign_role)
     bot.run(TOKEN)
