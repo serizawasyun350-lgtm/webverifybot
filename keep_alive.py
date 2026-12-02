@@ -1,123 +1,131 @@
 import os
-import requests
-from flask import Flask, request, redirect
-from threading import Thread
+import secrets
+import discord
+from discord import app_commands
+from discord.ext import commands
+import keep_alive
 
-app = Flask(__name__)
+TOKEN = os.getenv("DISCORD_TOKEN")
 
-# データ保存用の辞書
-auth_tokens = {}   # { user_token: {"user_id": int, "guild_id": int, "role_id": int} }
-guild_configs = {} # { guild_id: {"base_url": str, "role_id": int, "link": str, "redirect_uri": str} }
+intents = discord.Intents.default()
+intents.members = True
 
-bot_instance = None
-assign_role_callback = None
+class AuthBot(commands.Bot):
+    def __init__(self):
+        super().__init__(command_prefix="!", intents=intents)
 
-CLIENT_ID = os.getenv("CLIENT_ID")
-CLIENT_SECRET = os.getenv("CLIENT_SECRET")
+    async def setup_hook(self):
+        self.add_view(VerifyButtonView())
+        await self.tree.sync()
 
-@app.route('/')
-def home():
-    return "Bot is alive and running!"
+bot = AuthBot()
 
-# 1. /verify?token={usertoken} の処理
-@app.route('/verify', methods=['GET'])
-def verify():
-    token = request.args.get('token')
-    print(f"[DEBUG] /verify アクセス検知 - token: {token}")
-    
-    if not token or token not in auth_tokens:
-        return "<h3>エラー: 無効または期限切れの認証トークンです。Discordから再度ボタンを押し直してください。</h3>", 400
+async def assign_role(guild_id: int, user_id: int, role_id: int):
+    guild = bot.get_guild(guild_id)
+    if not guild:
+        return
+    member = guild.get_member(user_id)
+    if not member:
+        try:
+            member = await guild.fetch_member(user_id)
+        except discord.NotFound:
+            return
+    role = guild.get_role(role_id)
+    if role and member:
+        await member.add_roles(role, reason="Web認証完了")
 
-    data = auth_tokens[token]
-    guild_id = data["guild_id"]
-    config = guild_configs.get(guild_id, {})
-    
-    redirect_uri = config.get("redirect_uri")
-    
-    # リダイレクトURL（Discord OAuth2）が設定されている場合はそちらへ飛ばす
-    if redirect_uri and CLIENT_ID:
-        oauth_url = (
-            f"https://discord.com/api/oauth2/authorize"
-            f"?client_id={CLIENT_ID}"
-            f"&redirect_uri={requests.utils.quote(redirect_uri, safe='')}"
-            f"&response_type=code"
-            f"&scope=identify"
-            f"&state={token}"
-        )
-        return redirect(oauth_url)
-    else:
-        # OAuthを使わない場合は直接ロールを付与
-        if bot_instance and assign_role_callback:
-            bot_instance.loop.create_task(
-                assign_role_callback(guild_id, data["user_id"], data["role_id"])
+class VerifyButtonView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Web認証を開始する", style=discord.ButtonStyle.green, custom_id="web_verify_start_btn")
+    async def verify_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        guild_id = interaction.guild_id
+        config = keep_alive.guild_configs.get(guild_id)
+
+        if not config or "base_url" not in config or "role_id" not in config:
+            await interaction.response.send_message(
+                "⚠️ このサーバーの認証設定が完了していません。管理者に `/setup2` と `/setupwebauth` の実行を依頼してください。",
+                ephemeral=True
             )
-            del auth_tokens[token]
-            return "<h3>認証が完了しました！Discordに戻ってロールが付与されているか確認してください。</h3>"
-        return "<h3>システムエラー: Botが準備できていません。</h3>", 500
+            return
 
-# 2. Discord認証からのリダイレクト受け取り処理（/callback）
-@app.route('/callback', methods=['GET'])
-def callback():
-    code = request.args.get('code')
-    state_token = request.args.get('state')
-    print(f"[DEBUG] /callback アクセス検知 - code: {bool(code)}, state: {state_token}")
+        user_token = secrets.token_urlsafe(24)
+        keep_alive.auth_tokens[user_token] = {
+            "user_id": interaction.user.id,
+            "guild_id": guild_id,
+            "role_id": config["role_id"]
+        }
 
-    if not code or not state_token or state_token not in auth_tokens:
-        return "<h3>認証エラー: 不正なリクエストか、セッションが切れました。</h3>", 400
+        base_url = config["base_url"].rstrip("/")
+        verify_url = f"{base_url}/verify?token={user_token}"
 
-    data = auth_tokens[state_token]
-    guild_id = data["guild_id"]
-    config = guild_configs.get(guild_id, {})
-    redirect_uri = config.get("redirect_uri")
-
-    # 認可コードをアクセストークンに交換
-    token_res = requests.post(
-        "https://discord.com/api/oauth2/token",
-        data={
-            "client_id": CLIENT_ID,
-            "client_secret": CLIENT_SECRET,
-            "grant_type": "authorization_code",
-            "code": code,
-            "redirect_uri": redirect_uri,
-        },
-        headers={"Content-Type": "application/x-www-form-urlencoded"}
-    )
-
-    if token_res.status_code != 200:
-        return f"<h3>OAuth2トークン取得失敗</h3><p>{token_res.text}</p>", 400
-
-    access_token = token_res.json().get("access_token")
-
-    # ユーザー情報取得
-    user_res = requests.get(
-        "https://discord.com/api/users/@me",
-        headers={"Authorization": f"Bearer {access_token}"}
-    )
-    if user_res.status_code != 200:
-        return "<h3>ユーザー情報の取得に失敗しました。</h3>", 400
-
-    oauth_user_id = int(user_res.json().get("id"))
-    if oauth_user_id != data["user_id"]:
-        return "<h3>エラー: ボタンを押したアカウントとブラウザのアカウントが一致しません。</h3>", 403
-
-    # ロール付与
-    if bot_instance and assign_role_callback:
-        bot_instance.loop.create_task(
-            assign_role_callback(guild_id, data["user_id"], data["role_id"])
+        embed = discord.Embed(
+            title="🔐 Web認証リンクを発行しました",
+            description=f"以下のリンクから認証を完了してください。\n\n👉 **[認証ページを開く]({verify_url})**\n\n※このリンクはあなた専用です。",
+            color=discord.Color.blue()
         )
-        del auth_tokens[state_token]
-        return "<h3>Web認証が完了しました！Discordに戻ってください。</h3>"
+        if config.get("link") and config.get("link") != "なし":
+            embed.add_field(name="関連リンク", value=config["link"], inline=False)
 
-    return "<h3>エラー: Botが応答しませんでした。</h3>", 500
+        await interaction.response.send_message(embed=embed, ephemeral=True)
 
-def run():
-    port = int(os.environ.get("PORT", 8080))
-    app.run(host="0.0.0.0", port=port)
+# /setup2 コマンド
+@bot.tree.command(name="setup2", description="サーバーのベースURL（RenderのURL）を設定します")
+@app_commands.describe(
+    guildid="設定対象のサーバーID",
+    baseurl="RenderのURL（例: https://your-app.onrender.com）"
+)
+@app_commands.default_permissions(administrator=True)
+async def setup2(interaction: discord.Interaction, guildid: str, baseurl: str):
+    try:
+        g_id = int(guildid)
+    except ValueError:
+        await interaction.response.send_message("❌ `guildid` は数字で入力してください。", ephemeral=True)
+        return
 
-def keep_alive(bot, callback_func):
-    global bot_instance, assign_role_callback
-    bot_instance = bot
-    assign_role_callback = callback_func
-    t = Thread(target=run)
-    t.daemon = True
-    t.start()
+    if g_id not in keep_alive.guild_configs:
+        keep_alive.guild_configs[g_id] = {}
+
+    keep_alive.guild_configs[g_id]["base_url"] = baseurl.rstrip("/")
+
+    await interaction.response.send_message(
+        f"✅ **基本設定を保存しました**\n・サーバーID: `{g_id}`\n・Base URL: `{baseurl.rstrip('/')}`",
+        ephemeral=True
+    )
+
+# /setupwebauth コマンド
+@bot.tree.command(name="setupwebauth", description="認証ロール・案内リンク・リダイレクトURLを設定し認証パネルを設置します")
+@app_commands.describe(
+    role="認証完了後に付与するロール",
+    link="案内用URL（ない場合は 'なし'）",
+    redirect_url="Discord Developer Portalに登録したリダイレクトURL（例: https://your-app.onrender.com/callback）"
+)
+@app_commands.default_permissions(administrator=True)
+async def setupwebauth(interaction: discord.Interaction, role: discord.Role, link: str, redirect_url: str):
+    g_id = interaction.guild_id
+    if g_id not in keep_alive.guild_configs:
+        keep_alive.guild_configs[g_id] = {}
+
+    keep_alive.guild_configs[g_id]["role_id"] = role.id
+    keep_alive.guild_configs[g_id]["link"] = link
+    keep_alive.guild_configs[g_id]["redirect_uri"] = redirect_url
+
+    embed = discord.Embed(
+        title="🛡️ Web認証パネル",
+        description="下のボタンを押して専用URLを発行し、Web認証を行ってください。",
+        color=discord.Color.green()
+    )
+    if link and link != "なし":
+        embed.add_field(name="詳細・規約リンク", value=link, inline=False)
+
+    await interaction.response.send_message("✅ Web認証パネルを設置しました。", ephemeral=True)
+    await interaction.channel.send(embed=embed, view=VerifyButtonView())
+
+@bot.event
+async def on_ready():
+    print(f"Logged in as {bot.user} (ID: {bot.user.id})")
+
+if __name__ == "__main__":
+    keep_alive.keep_alive(bot, assign_role)
+    bot.run(TOKEN)
