@@ -17,14 +17,16 @@ CLIENT_SECRET = os.getenv("CLIENT_SECRET")
 
 @app.route('/')
 def home():
-    return "Bot is alive!"
+    return "Bot is alive and running!"
 
 # 1. /verify?token={usertoken} の処理
-@app.route('/verify')
+@app.route('/verify', methods=['GET'])
 def verify():
     token = request.args.get('token')
+    print(f"[DEBUG] /verify アクセス検知 - token: {token}")
+    
     if not token or token not in auth_tokens:
-        return "<h3>エラー: 無効または期限切れの認証トークンです。Discordから再度ボタンを押してください。</h3>", 400
+        return "<h3>エラー: 無効または期限切れの認証トークンです。Discordから再度ボタンを押し直してください。</h3>", 400
 
     data = auth_tokens[token]
     guild_id = data["guild_id"]
@@ -54,10 +56,11 @@ def verify():
         return "<h3>システムエラー: Botが準備できていません。</h3>", 500
 
 # 2. Discord認証からのリダイレクト受け取り処理（/callback）
-@app.route('/callback')
+@app.route('/callback', methods=['GET'])
 def callback():
     code = request.args.get('code')
     state_token = request.args.get('state')
+    print(f"[DEBUG] /callback アクセス検知 - code: {bool(code)}, state: {state_token}")
 
     if not code or not state_token or state_token not in auth_tokens:
         return "<h3>認証エラー: 不正なリクエストか、セッションが切れました。</h3>", 400
